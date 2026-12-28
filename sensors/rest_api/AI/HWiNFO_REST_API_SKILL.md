@@ -24,7 +24,7 @@ JSON over HTTP(S). Read live sensor readings and manage a per-sensor filter (hid
 
 Every JSON of the API carries a root `"Version"` (integer). **Each kind of JSON has its own version**, they can change
 independently: a client must compare the version of a JSON with the versions it knows for THAT kind, not with one global
-number. Currently all four are **1**.
+number. Currently all five are **1**.
 
 **Backward compatibility:** a side supports a range `min..current` per JSON, not a single number. It writes `current` and
 accepts every version from `min` to `current`. When a JSON moves to version 2 the server raises `current` to 2 and keeps
@@ -37,6 +37,7 @@ accepts every version from `min` to `current`. When a JSON moves to version 2 th
 | `GET /api/sensors/sdb` | 1 | server -> client | the server sends `"Version"` (the file's own; `1` is added when the file has none; a file with another version gives `500`). Client: same rule as `read` |
 | `POST /api/sensors/filter/apply` | 1 | client -> server | `Version` **required**: missing, not an integer or not supported = `400 {"error":"'Version' is missing"}` / `"'Version' must be an integer"` / `"unsupported 'Version' 2 (supported: 1)"` (the supported number is that JSON's own) |
 | `POST /api/sensors/logging/setup` | 1 | client -> server | same rule as `filter/apply` |
+| `POST /api/sensors/setup` | 1 | client -> server | same rule as `filter/apply` |
 
 Bodies of `filter/reset`, `logging/start`, `logging/stop` and `update_display` are ignored (no Version needed).
 
@@ -52,6 +53,7 @@ Bodies of `filter/reset`, `logging/start`, `logging/stop` and `update_display` a
 | POST | `/api/sensors/logging/setup` | options of HWiNFO's built-in logging (file, format, limits; body = JSON, see below): `200 {"ok":true}` or `400 {"error":..}` |
 | POST | `/api/sensors/logging/start` | start HWiNFO's built-in logging with the `setup` options; only readings with `logging` = 1 are written (body ignored): `409 {"error":..}` if logging is already running, else `200 {"ok":true}` |
 | POST | `/api/sensors/logging/stop` | stop HWiNFO's built-in logging and close the file (body ignored): `409 {"error":..}` if logging is not running, else `200 {"ok":true}` |
+| POST | `/api/sensors/setup` | general sensor options (body = JSON, see below): `200 {"ok":true}` or `400 {"error":..}` |
 | POST | `/api/sensors/update_display` | makes HWiNFO redraw the sensor list in its Sensors window (invalidates the UI only; does NOT read fresh values); use after `filter/apply` / `filter/reset` (body ignored), `200 {"ok":true}` |
 
 ### POST /api/sensors/logging/setup
@@ -67,6 +69,22 @@ Body (root `"Version": 1` is **required**, see "Version" above; all other values
 `file path` = free text (folder of the log file). Allowed: `file type` csv | json | yaml; `data/time format` default | RFC 3339 | ISO 8601; `json type` by timestamp |
 by sensors; `logging time limit` / `logging delay` = seconds (number >= 0). Invalid body or value: `400 {"error":..}`.
 These options configure HWiNFO's built-in logging; `logging/start` begins it, `logging/stop` ends it, and it also ends when `logging time limit` is reached.
+When the server is configured to update data on read, a log row is written on `GET /api/sensors/read`: keep reading at the wanted
+log interval while logging, otherwise the file contains only the header lines.
+
+### POST /api/sensors/setup
+
+Body (same scheme as `logging/setup`: root `"Version": 1` is **required**, see "Version" above; all other values are
+**strings**; every key is optional; unknown keys are ignored):
+
+```json
+{ "Version": 1, "Polling Period Global": "1000" }
+```
+
+`Polling Period Global` = how often HWiNFO polls all sensors, milliseconds: a string holding a **signed 32-bit integer**
+(-2147483648..2147483647; decimal digits with an optional `+`/`-`, no spaces, no fraction or exponent).
+Errors (`400`): `"'Polling Period Global' must be a string"` (e.g. a JSON number `1000`),
+`"... must be a signed 32-bit integer"`, `"... must be in -2147483648..2147483647"`. A rejected body changes nothing.
 
 ### GET /api/sensors/read
 
@@ -115,6 +133,8 @@ Real example (captured from a running server):
   (`"MB"`, `"%"`, `"°C"`, empty string = no unit) and the description of a reading are the `Unit` and `Tooltip` strings
   in its node of `GET /api/sensors/sdb`; clients fetch the SDB once (before showing the first values) and look them up
   by sensor / reading name (and type). Without an SDB, show the values without a unit.
+- **Sensors can appear while the server runs.** There is no change flag: if `read` contains a reading (name + type) that
+  the loaded SDB does not have, fetch `/api/sensors/sdb` again. Limit the retries (e.g. 3 per reading, 10 s apart).  
 - **Timing:** next to the three local-time strings the root carries the same instants as numbers,
   UTC epoch milliseconds with 3 decimals: `"Timestamp RS ms"`, `"Timestamp ms"`, `"Timestamp RE ms"` (not sensors, not
   strings: skip them like `Version`). They come first in the object, before the sensors. `RS` = before the sensor read, `Timestamp` = after it,
@@ -125,7 +145,7 @@ Real example (captured from a running server):
 
 ### GET /api/sensors/sdb
 
-The Sensor Database (SDB): a hierarchical description of all sensors (hierarchy, location, reading type, unit, tooltip, flags). It is the static counterpart of `read`, which carries only values: load it once, then match each `read` value to its node by sensor / reading name and type. The flags-only form of the same tree is what `filter/apply` accepts. Errors: `404 {"error":"..."}` if the tree is not available, `500 {"error":"..."}` if it is
+The Sensor Database (SDB): a hierarchical description of all sensors (hierarchy, location, reading type, unit, tooltip, flags). It is the static counterpart of `read`, which carries only values: load it once (and again when `read` shows a reading it does not have, see above), then match each `read` value to its node by sensor / reading name and type. The flags-only form of the same tree is what `filter/apply` accepts. Errors: `404 {"error":"..."}` if the tree is not available, `500 {"error":"..."}` if it is
 invalid.
 
 Shape: **sensor -> sensor**, or **sensor -> group -> sensor**. Root `"Version": 1` comes first (see "Version" above).
@@ -193,7 +213,25 @@ curl -sk https://HOST:PORT/api/sensors/read
 curl -sk https://HOST:PORT/api/sensors/sdb
 curl -sk -X POST -H "Content-Type: text/plain" --data @filter.json https://HOST:PORT/api/sensors/filter/apply
 curl -sk -X POST -H "Content-Type: text/plain" -d "" https://HOST:PORT/api/sensors/filter/reset
+# sensor settings: values are strings ("1000", not 1000)
+curl -sk -X POST -H "Content-Type: text/plain" -d '{"Version":1,"Polling Period Global":"1000"}' https://HOST:PORT/api/sensors/setup
 ```
+
+The inline `-d '{...}'` form above is **bash** quoting. On Windows it sends a broken body and the server answers
+`400 {"error":"body must be a JSON object"}`:
+
+```bat
+:: cmd.exe: double quotes outside, escape the inner ones
+curl -sk -X POST -H "Content-Type: text/plain" -d "{\"Version\":1,\"Polling Period Global\":\"1000\"}" https://HOST:PORT/api/sensors/setup
+```
+
+```powershell
+# PowerShell 5.1 strips the inner quotes when calling curl.exe: use a body file ...
+curl.exe -sk -X POST -H "Content-Type: text/plain" --data "@setup.json" https://HOST:PORT/api/sensors/setup
+# ... or Invoke-RestMethod (self-signed HTTPS needs PowerShell 7 -SkipCertificateCheck; in 5.1 use http://)
+Invoke-RestMethod -Method Post -ContentType 'text/plain' -Body '{"Version":1,"Polling Period Global":"1000"}' http://HOST:PORT/api/sensors/setup
+```
+In PowerShell plain `curl` is an alias of `Invoke-WebRequest`; call `curl.exe`.
 
 ### Logging with curl
 
@@ -230,3 +268,5 @@ if (!r.ok || j.error) throw new Error(j.error || 'HTTP ' + r.status);
 4. To change a filter: GET `/api/sensors/sdb`, edit the flags, reduce the tree to flags only (keep nesting), enforce
    hide => monitoring 0, POST it, then GET `/api/sensors/sdb` again to confirm.
 5. Do not poll `read` too fast. POST only when the user intends the change.
+6. `setup` and `logging/setup`: every value except `Version` is a JSON **string**, also numbers (`"1000"`); a JSON
+   number gets `400 "'<key>' must be a string"`. Send only the keys you want to change.
